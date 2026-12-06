@@ -4,7 +4,9 @@
 
 不用注册、不用后端、照片不上传——所有像素计算都在你自己的浏览器里完成。
 
-**在线访问**：https://yi1479.github.io/photo-coach/　　**源码仓库**：https://github.com/yi1479/photo-coach
+**在线访问**：<https://yi1479.github.io/photo-coach/>
+
+**源码仓库**：<https://github.com/yi1479/photo-coach>
 
 ---
 
@@ -64,7 +66,7 @@ python -m http.server 8000
 然后访问 `http://localhost:8000`。
 
 ### 方式三：GitHub Pages 在线访问
-直接访问 https://yi1479.github.io/photo-coach/ ，不用下载任何文件，手机和电脑都能打开。
+直接访问 <https://yi1479.github.io/photo-coach/> ，不用下载任何文件，手机和电脑都能打开。
 
 ### 使用流程
 1. 打开页面，顶部四个标签切换功能。
