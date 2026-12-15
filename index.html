@@ -506,7 +506,7 @@ footer summary:hover{color:var(--text)}
   </main>
 
   <footer id="footPhoto" class="hidden">
-    <details><summary>说明与局限</summary><div class="ftext">数字是从画面反推的，不是相机记录。<b>靠谱</b>：人物位置、留白、地平线。<b>估算</b>：距离和手机高度，误差不小。<b>给不出</b>：拍照的人在你左前还是右前。找不到脸时按框估，会标出来。</div></details>
+    <details><summary>说明与局限</summary><div class="ftext">数字是从画面反推的，不是相机记录。<b>靠谱</b>：人物位置、留白、地平线。<b>估算</b>：距离和手机高度，误差不小；怼脸自拍只按脸宽估个大概。<b>给不出</b>：拍摄者相对人物本人的左右方位（只能按画面位置反推“站你左前还是右前”）。找不到脸时按框估，会标出来。</div></details>
   </footer>
 
   <footer id="footAngle">
@@ -692,8 +692,10 @@ function dilateMask(mask,w,h){
   return out;
 }
 
-/* 连通域：4 邻域，栈式填涂，不用递归 */
-function components(mask,w,h){
+/* 连通域：4 邻域，栈式填涂，不用递归。
+   传了 box 就顺手统计“落在框内那部分”的像素与包围盒：怼脸自拍常把脸、脖子、
+   手连成一整块，块会越出用户框的边，量框内那部分才不会整块作废。 */
+function components(mask,w,h,box){
   const lab=new Int32Array(w*h);
   const stack=new Int32Array(w*h);
   const list=[];
@@ -704,18 +706,25 @@ function components(mask,w,h){
     let sp=0;
     stack[sp++]=p0;lab[p0]=id;
     let cnt=0,minX=w,maxX=-1,minY=h,maxY=-1,sumX=0,sumY=0;
+    let inCnt=0,inSumX=0,inSumY=0,inX0=w,inX1=-1,inY0=h,inY1=-1;
     while(sp>0){
       const p=stack[--sp];
       const x=p%w, y=(p-x)/w;
       cnt++;sumX+=x;sumY+=y;
       if(x<minX)minX=x; if(x>maxX)maxX=x;
       if(y<minY)minY=y; if(y>maxY)maxY=y;
+      if(box&&x>=box.bx0&&x<=box.bx1&&y>=box.by0&&y<=box.by1){
+        inCnt++;inSumX+=x;inSumY+=y;
+        if(x<inX0)inX0=x; if(x>inX1)inX1=x;
+        if(y<inY0)inY0=y; if(y>inY1)inY1=y;
+      }
       if(x>0&&mask[p-1]&&!lab[p-1]){lab[p-1]=id;stack[sp++]=p-1;}
       if(x<w-1&&mask[p+1]&&!lab[p+1]){lab[p+1]=id;stack[sp++]=p+1;}
       if(y>0&&mask[p-w]&&!lab[p-w]){lab[p-w]=id;stack[sp++]=p-w;}
       if(y<h-1&&mask[p+w]&&!lab[p+w]){lab[p+w]=id;stack[sp++]=p+w;}
     }
-    list.push({cnt,minX,maxX,minY,maxY,cx:sumX/cnt,cy:sumY/cnt});
+    list.push({cnt,minX,maxX,minY,maxY,cx:sumX/cnt,cy:sumY/cnt,
+      inCnt,inX0,inX1,inY0,inY1,inCx:inCnt?inSumX/inCnt:0,inCy:inCnt?inSumY/inCnt:0});
   }
   return list;
 }
@@ -732,38 +741,63 @@ function regionSubject(region,mask,w,h,faceHint){
   const bx1=clamp(Math.round(region.x1*w)-1,bx0+1,w-1);
   const by0=clamp(Math.round(region.y0*h),0,h-1);
   const by1=clamp(Math.round(region.y1*h)-1,by0+1,h-1);
-  const boxArea=(bx1-bx0+1)*(by1-by0+1);
+  const boxW=bx1-bx0+1, boxH=by1-by0+1;
+  const boxArea=boxW*boxH;
   const bell=(v,mid,sd)=>Math.exp(-Math.pow((v-mid)/sd,2));
 
   let face=null,bestScore=-1e9;
-  for(const c of components(dilateMask(mask,w,h),w,h)){
-    if(c.minX<bx0||c.maxX>bx1||c.minY<by0||c.maxY>by1)continue;
-    const bw=c.maxX-c.minX+1, bh=c.maxY-c.minY+1;
-    const fill=c.cnt/(bw*bh), ar=bw/bh, rel=c.cnt/boxArea;
-    if(c.cnt<20||rel<0.004)continue;         // 太小
+  for(const c of components(dilateMask(mask,w,h),w,h,{bx0,bx1,by0,by1})){
+    /* 完整落在框内的块直接用；怼脸自拍里脸常和脖子、手连成一片，或者框只圈了脸，
+       块会越出框边。以前这种块直接丢掉，退回按“框里是整个人”估，距离和自拍判定全偏。
+       现在只要大部分在框内，就按“框内那部分”量脸。 */
+    let m=null;
+    if(c.minX>=bx0&&c.maxX<=bx1&&c.minY>=by0&&c.maxY<=by1){
+      m={cnt:c.cnt,x0:c.minX,x1:c.maxX,y0:c.minY,y1:c.maxY,cx:c.cx,cy:c.cy,clipped:false};
+    }else if(c.inCnt>=20&&c.inCnt/c.cnt>=0.4){
+      m={cnt:c.inCnt,x0:c.inX0,x1:c.inX1,y0:c.inY0,y1:c.inY1,cx:c.inCx,cy:c.inCy,clipped:true};
+    }else continue;
+    const bw=m.x1-m.x0+1, bh=m.y1-m.y0+1;
+    const fill=m.cnt/(bw*bh), ar=bw/bh, rel=m.cnt/boxArea;
+    if(m.cnt<20||rel<0.004)continue;         // 太小
     if(fill<0.26)continue;                   // 太散
     if(ar>2.2||ar<0.32)continue;             // 细长条：手臂、脖颈横切
     /* 脸再小也该占框宽的一成半以上；小碎片（额头、手指、背景暖色）一律不要 */
-    if(bw/(bx1-bx0+1)<0.14||bh/(by1-by0+1)<0.05)continue;
-    const relX=(c.cx-bx0)/(bx1-bx0+1), relY=(c.cy-by0)/(by1-by0+1);
+    if(bw/boxW<0.14||bh/boxH<0.05)continue;
+    const relX=(m.cx-bx0)/boxW, relY=(m.cy-by0)/boxH;
     /* 水平居中、靠顶部、形状像脸、面积够大、太靠下扣分 */
     const score=2.6*bell(relX,0.5,0.26)+2.2*bell(relY,0.16,0.18)+
-      1.1*bell(ar,0.95,0.5)+0.9*Math.min(1,rel/0.022)+0.8*Math.min(1,bw/(bx1-bx0+1)/0.22)+0.5*fill+
+      1.1*bell(ar,0.95,0.5)+0.9*Math.min(1,rel/0.022)+0.8*Math.min(1,bw/boxW/0.22)+0.5*fill+
       0.35*(1-clamp(relY,0,1))-1.8*Math.max(0,relY-0.42);
-    if(score>bestScore){bestScore=score;face=c;}
+    if(score>bestScore){bestScore=score;face=Object.assign({edge:false},m);}
   }
-  const faceOK=!!face&&bestScore>=2.5;   // 没有像脸的块，别拿杂物凑数
+  let faceOK=!!face&&bestScore>=2.5;   // 没有像脸的块，别拿杂物凑数
+  /* 兜底：怼脸自拍框得紧、皮肤块又和脖子/手粘成一团被筛掉时，
+     框里皮肤占了一大半，就直接把框当成脸的范围来量，别退回去按全身估。 */
+  if(!faceOK){
+    let skinIn=0;
+    for(let y=by0;y<=by1;y++){
+      const row=y*w;
+      for(let x=bx0;x<=bx1;x++)if(mask[row+x])skinIn++;
+    }
+    if(skinIn/boxArea>=0.55&&boxW/boxH>=0.45&&boxW/boxH<=1.8){
+      face={cnt:skinIn,x0:bx0,x1:bx1,y0:by0,y1:by1,cx:(bx0+bx1)/2,cy:(by0+by1)/2};
+      faceOK=true;
+    }
+  }
 
-  const fw=face?(face.maxX-face.minX+1):0;
-  const fh=face?(face.maxY-face.minY+1):0;
+  const fw=face?(face.x1-face.x0+1):0;
+  const fh=face?(face.y1-face.y0+1):0;
   const hint=faceHint||null;
   const fx=hint?clamp(hint.x,0,1):(faceOK?face.cx/w:(bx0+bx1)/2/w);
   const fy=hint?clamp(hint.y,0,1):(faceOK?face.cy/h:by0/h+(by1-by0)/h*0.16);
+  /* 脸被画幅边缘裁掉一角（怼脸自拍很常见）：量到的尺寸只是下限，距离只能往近了说 */
+  const faceEdge=!!(face&&(face.x0<=0||face.x1>=w-1||face.y0<=0||face.y1>=h-1));
 
   return {
     found:true,
     faceReliable:!!(faceOK||hint),
     faceH:fh,faceW:fw,
+    faceEdge,
     fx,fy,
     faceHint:hint?{x:fx,y:fy}:null,
     x0:bx0,y0:by0,x1:bx1,y1:by1,
@@ -927,40 +961,72 @@ function analyze(img,exif,region,faceHint,whoAns){
   const hasLine=bestV>=Math.max(16,Math.round(nPts*0.05))&&nPts>60;
   const tiltDeg=hasLine?(thetaPeak-90):0;
 
-  /* 天空与地平线 */
+  /* 天空与地平线：先按行统计天空，再逐列找“天空下沿”。
+     整行比例容易被两侧建筑/树梢带偏；逐列看的话，没被人物和建筑挡住的列会一直
+     落到真正的地平线，取这些列下沿的 80 分位，比单看整行更稳。 */
   const rowSky=new Float64Array(h);
+  const skyMask=new Uint8Array(N);
   let skyCnt=0;
   for(let y=0;y<h;y++){
     let c=0;
     for(let x=0;x<w;x++){
-      const i=(y*w+x)*4;
+      const p=y*w+x,i=p*4;
       const r=data[i],g=data[i+1],b=data[i+2];
       const L=0.299*r+0.587*g+0.114*b;
       const mx=r>g?(r>b?r:b):(g>b?g:b);
       const mn=r<g?(r<b?r:b):(g<b?g:b);
       const s=mx>0?(mx-mn)/mx:0;
-      if((b>r+14&&b>=g+4&&L>70)||(L>214&&s<0.15)){c++;skyCnt++;}
+      if((b>r+14&&b>=g+4&&L>70)||(L>214&&s<0.15)){c++;skyCnt++;skyMask[p]=1;}
     }
     rowSky[y]=c/w;
   }
   const skyRatio=skyCnt/N;
-  let hasSky=false,horizonY=0;
+  let hasSky=false,horizonY=0,skySpread=0,skyBasis='';
   {
     const lim=Math.min(h,Math.floor(h*0.4));
     let acc=0,cc=0;
     for(let y=0;y<lim;y++){acc+=rowSky[y];cc++;}
-    if(cc&&acc/cc>0.3){
-      hasSky=true;
-      let tot=0;
-      for(let y=0;y<h;y++)tot+=rowSky[y];
-      let run=0,hy=h-1;
-      if(tot>0){
-        for(let y=0;y<h;y++){
-          run+=rowSky[y];
-          if(run>=tot*0.98){hy=y;break;}
-        }
+    if(cc&&acc/cc>0.25&&skyRatio>0.03){
+      /* 人物框占住的列不参与：被框挡住时天空下沿会停在他头顶 */
+      let rx0=0,rx1=-1;
+      if(hasRegion){
+        rx0=Math.max(0,Math.round(region.x0*w)-2);
+        rx1=Math.min(w-1,Math.round(region.x1*w)+2);
       }
-      horizonY=hy/h;
+      const bots=[];
+      for(let x=0;x<w;x++){
+        if(x>=rx0&&x<=rx1)continue;
+        let last=-1,gap=0;
+        for(let y=0;y<h;y++){
+          if(skyMask[y*w+x]){last=y;gap=0;}
+          else{
+            if(last<0)break;             // 这列顶端不是天空
+            gap++;
+            if(gap>3)break;              // 连续 4 行不是天空，天空段结束（容得下电线、树枝）
+          }
+        }
+        if(last>=0)bots.push(last);
+      }
+      if(bots.length>=Math.max(12,Math.round(w*0.12))){
+        bots.sort((a,b)=>a-b);
+        const q=v=>{const k=(bots.length-1)*v,lo=Math.floor(k),hi=Math.ceil(k);return bots[lo]+(bots[hi]-bots[lo])*(k-lo);};
+        horizonY=(q(0.8)+0.5)/h;
+        skySpread=(q(0.75)-q(0.25))/h;   // 各列下沿散不散 → 地平线可信度
+        skyBasis='逐列天空下沿';
+      }else{
+        /* 列太少（几乎全是墙、树）就退回整行累计的老办法 */
+        let tot=0;
+        for(let y=0;y<h;y++)tot+=rowSky[y];
+        let run=0,hy=h-1;
+        if(tot>0){
+          for(let y=0;y<h;y++){
+            run+=rowSky[y];
+            if(run>=tot*0.96){hy=y;break;}
+          }
+        }
+        horizonY=hy/h;skySpread=0.2;skyBasis='整行天空比例';
+      }
+      hasSky=true;
     }
   }
 
@@ -1014,22 +1080,25 @@ function analyze(img,exif,region,faceHint,whoAns){
   else scene='室内或阴天等柔和环境';
 
   /* 俯仰角：地平线永远落在镜头高度那条水平线上，所以它能反推俯仰 */
-  let pitch=null,pitchSrc='无地平线';
+  let pitch=null,pitchSrc='无地平线',pitchErr=null;
   if(hasSky){
     pitch=Math.atan((0.5-horizonY)*2*tanV)*DEG;
-    pitchSrc='按地平线位置反推';
+    /* 各列天空下沿散得越开，地平线越不可靠；换算成俯仰误差，后面用来放宽“齐平”的范围 */
+    pitchErr=Math.max(1.2,Math.atan(Math.max(0.02,skySpread*0.5)*2*tanV)*DEG);
+    pitchSrc='按地平线位置反推（地平线在画面 '+(horizonY*100).toFixed(0)+'% 高度）';
   }
 
   let angleType='不确定',angleConf='低';
-  if(hasSky){
-    if(skyRatio>0.52||horizonY>0.66){angleType='仰拍';angleConf='中';}
-    else if(skyRatio<0.18||horizonY<0.34){angleType='俯拍';angleConf='中';}
-    else {angleType='平视';angleConf='中';}
-    pitchSrc='天空占 '+(skyRatio*100).toFixed(0)+'%，地平线在画面 '+(horizonY*100).toFixed(0)+'% 高度';
+  if(pitch!==null){
+    const jit=Math.max(2.5,pitchErr*1.2);
+    if(pitch>jit)angleType='俯拍';
+    else if(pitch<-jit)angleType='仰拍';
+    else angleType='平视';
+    angleConf=skySpread>0.12?'低':'中';
   }
 
   /* ---- 机位反推 ---- */
-  const geo={hFOV,vFOV,fEq,f35Known:!!f35,lensLabel,hasSky,horizonY,pitch,pitchSrc};
+  const geo={hFOV,vFOV,fEq,f35Known:!!f35,lensLabel,hasSky,horizonY,pitch,pitchErr,pitchSrc,skyBasis};
 
   if(person){
     const s=person;
@@ -1064,31 +1133,51 @@ function analyze(img,exif,region,faceHint,whoAns){
     /* 景别与距离：按“头在画面里多高”推。
        框里有脸就用脸的尺寸；找不到脸（背身、侧脸、戴帽子）就按“框里装的是整个人”
        估头高（身高约 7.5 个头），并在界面上标成估算。 */
-    const HEAD=0.24;
+    const HEAD=0.235;
     geo.dApprox=false;
     if(s.faceH>6){
-      geo.headFrac=s.faceH*0.6/h;
+      /* 脸宽比脸高稳得多：脸高很容易把脖子、头发一起算进来（自拍里最常见），
+         脸宽受脖子影响小。脸宽≈0.6 个头高，先按宽算；脸高按最完整的“发际到下巴”
+         ≈0.62 个头高封顶，两者取小的那个，脖子连进来时不会把距离说近。
+         极窄的块（侧脸/只露半张脸）宽靠不住，退回按脸高算。 */
+      let headPx=s.faceW>4&&s.faceW>=s.faceH*0.45
+        ?Math.min(s.faceW*1.66,s.faceH/0.62)
+        :s.faceH/0.72;
+      geo.headFrac=headPx/h;
+      /* 脸被画幅裁掉一角：量到的是下限，头只会比这更大，距离按怼脸算 */
+      if(s.faceEdge&&s.faceW>w*0.5)geo.headFrac=Math.max(geo.headFrac,0.9);
     }else{
       geo.headFrac=clamp(geo.hRatio/7.5,0.03,0.45);
       geo.dApprox=true;
     }
-    geo.shot=geo.headFrac>0.30?'特写':(geo.headFrac>0.155?'半身':(geo.headFrac>0.09?'七分身':(geo.headFrac>0.05?'全身':'环境人像')));
-    geo.D=clamp(HEAD/(geo.headFrac*2*tanV),0.45,15);
-    geo.distLabel=geo.D<1?'1 米以内':(geo.D<2.5?'1–2.5 米（一两步）':(geo.D<5?'2.5–5 米（三四步）':'5 米以上'));
+    /* 头占画面三分之二以上就是怼脸：单独一类，别和普通特写混在一起 */
+    geo.tight=geo.headFrac>=0.66;
+    geo.shot=geo.tight?'怼脸特写':(geo.headFrac>0.30?'特写':(geo.headFrac>0.155?'半身':(geo.headFrac>0.09?'七分身':(geo.headFrac>0.05?'全身':'环境人像'))));
+    /* 下限放到 0.2 米：怼脸自拍就是二三十厘米，以前卡在 0.45 米，全说成“半米上下” */
+    geo.D=clamp(HEAD/(geo.headFrac*2*tanV),0.2,15);
+    geo.distLabel=geo.D<0.32?'不到半臂（约 20–30 厘米）':(geo.D<0.55?'半臂左右（约 30–50 厘米）':(geo.D<1?'1 米以内':(geo.D<2.5?'1–2.5 米（一两步）':(geo.D<5?'2.5–5 米（三四步）':'5 米以上'))));
 
-    /* 相机相对眼睛的高度 */
+    /* 相机相对眼睛的高度：只有拿到地平线（知道俯仰）才敢算；
+       没有地平线时俯仰是未知数，硬按“端平”算会把高低说反，宁可不给。 */
     const beta=Math.atan((fy-0.5)*2*tanV)*DEG;
+    geo.beta=beta;
     if(pitch!==null){
-      geo.camAbove=geo.D*Math.tan((pitch+beta)*RAD);
+      geo.camDelta=pitch+beta;
+      geo.camAbove=geo.D*Math.tan(geo.camDelta*RAD);
+      geo.camKnown=true;
       geo.camApprox=false;
       geo.camSrc='按俯仰角与眼睛在画面中的位置换算';
+      const e=Math.max(2.2,pitchErr*1.2),d=geo.camDelta,wide=9+pitchErr;
+      geo.camLabel=Math.abs(d)<e?'与眼睛齐平':
+        (d>0?(d<wide?'略高于眼睛':'明显高于眼睛'):(-d<wide?'略低于眼睛':'明显低于眼睛'));
     }else{
-      /* 没有地平线就不知道俯仰，只能假设镜头端平，给出一个下限值 */
-      geo.camAbove=geo.D*Math.tan(beta*RAD);
+      geo.camDelta=null;
+      geo.camAbove=null;
+      geo.camKnown=false;
       geo.camApprox=true;
-      geo.camSrc='画面里没有天空，无法确定俯仰，这一项按“镜头端平”假设反推';
+      geo.camSrc='画面里没有可用地平线，手机高低与俯仰不硬估';
+      geo.camLabel='高度看不准';
     }
-    geo.camLabel=geo.camAbove>0.5?'明显高于眼睛':(geo.camAbove>0.12?'略高于眼睛':(geo.camAbove>-0.12?'与眼睛齐平':(geo.camAbove>-0.5?'略低于眼睛':'明显低于眼睛')));
   }
 
   let lSum=0,rSum=0,lc=0,rc=0;
@@ -1128,8 +1217,10 @@ function analyze(img,exif,region,faceHint,whoAns){
 function pctTxt(v){return Math.round(v*100)+'%';}
 
 /* 自拍识别：只用几何、EXIF 和已有结论，不下载模型、不认人形。
-   前置自拍的典型组合是「一条手臂的距离 + 大脸特写/半身 + 广角 + 正对镜头 + 手机常举高俯拍」；
+   前置自拍的典型组合是「一条手臂以内 + 大脸特写/怼脸 + 广角 + 正对镜头 + 手机常举高俯拍」；
    单独一条都不算数，凑够证据才下结论。跑过姿势表情时，关键点给的镜像是最强的一条证据。
+   怼脸自拍（脸占满画面、离镜头二三十厘米）单独加权：这么近的距离别人很难凑，
+   算是自拍最硬的证据之一。
    override 是选图前你先答的那题：'selfie' / 'other' 直接按答案走，自动证据只作参考；
    null 表示「不确定，你来判」，才真的按下面这套分数推。 */
 function selfieVerdict(R,override){
@@ -1139,19 +1230,26 @@ function selfieVerdict(R,override){
   if(!s.found)return none;
   let sc=0;const ev=[],against=[];
   const D=g.D;
-  if(D<=0.85){sc+=2.4;ev.push('人离镜头就一条手臂那么远');}
-  else if(D<=1.2){sc+=1.3;ev.push('人离镜头差不多一臂，或者用了短自拍杆');}
-  else if(D>=2){sc-=2;against.push('人离镜头两步以上，手举不到这么远');}
-  if(g.shot==='特写'||g.shot==='半身'){sc+=1.1;ev.push('拍到的是'+g.shot+'，脸占得大');}
+  if(D<=0.32){sc+=3.0;ev.push('镜头几乎贴着人脸，这么近只有自己举手机才够得着');}
+  else if(D<=0.55){sc+=2.6;ev.push('人离镜头不到半臂，别人很难凑这么近');}
+  else if(D<=0.78){sc+=2.0;ev.push('人离镜头就一条手臂那么远');}
+  else if(D<=1.15){sc+=1.1;ev.push('人离镜头差不多一臂，或者用了短自拍杆');}
+  else if(D>=1.9){sc-=2;against.push('人离镜头快两步了，手举不到这么远');}
+  if(g.shot==='怼脸特写'){sc+=1.4;ev.push('脸占了大半个画面，是怼脸特写，手机就在脸前');}
+  else if(g.shot==='特写'||g.shot==='半身'){sc+=1.1;ev.push('拍到的是'+g.shot+'，脸占得大');}
   else if(g.shot==='全身'||g.shot==='环境人像'){sc-=1.4;against.push('拍到'+g.shot+'，得退远才装得下');}
   if(g.f35Known&&g.fEq<=28){sc+=0.8;ev.push('视角偏广，像手机前置');}
   if(Math.abs(g.offAxis||0)<5){sc+=0.6;ev.push('人正对着镜头');}
   if(g.pitch!==null&&g.pitch!==undefined&&g.pitch>=3){sc+=0.8;ev.push('镜头往下压，像把手机举高了');}
-  if(g.camAbove!==null&&g.camAbove!==undefined&&g.camAbove>0.08){sc+=0.5;ev.push('手机比眼睛高');}
+  if(g.camKnown&&g.camAbove>0.08){sc+=0.5;ev.push('手机比眼睛高');}
   if(mir){sc+=2.2;ev.push('画面是镜像的，前置摄像头常这样');}
   const base={mir,D,byUser:false,why:(sc>=0?ev:against).join('；')||'能看出来的线索不多'};
-  const tipSelf='自己举着手机拍，手臂伸直就行，别照着下面反推的距离往后退。前置画面常是镜像，左右照取景框看就好。';
-  const tipOther='让别人站在你正前方，手机端到眼睛高度，按这张的构图摆。想自己拍就改成一臂距离，画面会窄一些。';
+  const tipSelf='自己举着手机拍，'+
+    (D<=0.32?'胳膊弯一点，手机离脸二三十厘米就行，不用完全伸直。'
+      :(D<=0.55?'胳膊稍微弯一点，手机离脸三四十厘米就行，不用完全伸直。'
+        :(D>1.45?'要拉出这个距离，得把手机支远一点或者用自拍杆。':'手臂伸直就行。')))+
+    '别照着下面反推的距离往后退。前置画面常是镜像，左右照取景框看就好。';
+  const tipOther='让别人站到反推的位置，手机高度和镜头俯仰照上面给的值，按这张的构图摆。';
   const tipMaybe='先按上面的摆法试一张，再对着取景框看脸的大小。顺手点一下「分析姿势与表情」，判断会更准。';
 
   if(override==='selfie'||override==='other'){
@@ -1181,14 +1279,48 @@ function nineCross(fx,fy){
   const cx=fx<0.5?1/3:2/3,cy=fy<0.5?1/3:2/3;
   return {name:(fx<0.5?'左':'右')+(fy<0.5?'上':'下')+'交叉点',d:Math.hypot(fx-cx,fy-cy)};
 }
-/* 距离说成“几步”比报米数好懂：一步按 0.7 米算 */
+/* 距离说成“几步”比报米数好懂：一步按 0.7 米算；一臂以内的近景再细分成半臂、不到一臂。
+   半边手臂（手肘到指尖）约 35 厘米，所以 0.32 米以内算“快贴脸”，0.55 米以内算“半臂以内”。 */
 function stepTxt(d){
   if(!isFinite(d))return '说不准多远';
-  if(d<=0.9)return '不到一步';
-  if(d<=1.4)return '一步左右';
-  if(d<=2.2)return '两步左右';
-  if(d<=3.4)return '三四步';
-  return '好几步';
+  if(d<=0.32)return '不到半臂（快贴脸了）';
+  if(d<=0.55)return '半臂以内';
+  if(d<=0.8)return '不到一步';
+  if(d<=1.25)return '一步左右';
+  if(d<=1.9)return '两步左右';
+  if(d<=2.75)return '三四步';
+  if(d<=3.9)return '四五步';
+  return '五六步以上';
+}
+/* 给“拍摄的人站哪 · 手机放哪”用的完整说法：步数后面补上米数，免得“好几步”没概念 */
+function distPlain(d){
+  if(!isFinite(d))return '说不准多远';
+  if(d<=0.32)return '不到半臂（约 20–30 厘米）';
+  if(d<=0.55)return '半臂左右（约 30–50 厘米）';
+  if(d<=0.8)return '不到一步（约 50–80 厘米）';
+  if(d<=1.25)return '一步左右（约 1 米）';
+  if(d<=1.9)return '两步左右（约 1.5 米）';
+  if(d<=2.75)return '三四步远（约 2–3 米）';
+  if(d<=3.9)return '四五步远（约 3–4 米）';
+  return '五六步开外（约 '+Math.round(d)+' 米）';
+}
+
+/* 机位说法统一出口：只有拿到地平线（知道俯仰）才算手机高低和俯仰；
+   拿不到就明说看不准，不拿“镜头端平”硬凑一个答案。 */
+function camBand(g){
+  if(!g||!g.camKnown||g.camAbove===null||g.camAbove===undefined)
+    return {known:false,band:0,txt:'和眼睛差不多高'};
+  const d=g.camDelta||0,e=Math.max(2.2,(g.pitchErr||0)*1.2),wide=9+(g.pitchErr||0);
+  if(Math.abs(d)<e)return {known:true,band:0,txt:'和眼睛差不多高'};
+  if(d>0)return {known:true,band:d<wide?1:2,txt:d<wide?'比眼睛稍高一点':'比眼睛高出一截'};
+  return {known:true,band:-d<wide?-1:-2,txt:-d<wide?'比眼睛稍低一点':'比眼睛低一截'};
+}
+function pitchBand(g){
+  if(!g||g.pitch===null||g.pitch===undefined)return {known:false,band:0,txt:'端平'};
+  const p=g.pitch,e=Math.max(1.8,(g.pitchErr||0)*1.2),wide=8+(g.pitchErr||0);
+  if(Math.abs(p)<e)return {known:true,band:0,txt:'端平'};
+  if(p>0)return {known:true,band:p<wide?1:2,txt:p<wide?'稍微往下压一点':'明显往下压'};
+  return {known:true,band:-p<wide?-1:-2,txt:-p<wide?'稍微往上抬一点':'明显往上抬'};
 }
 
 function nineGuide(R){
@@ -1208,12 +1340,13 @@ function buildHero(R){
   if(SF.state==='selfie')p.push('像自己举着手机拍的，人离镜头'+stepTxt(g.D));
   else if(SF.state==='other')p.push('像别人帮你拍的，人离镜头'+stepTxt(g.D));
   else p.push('人离镜头'+stepTxt(g.D));
-  if(g.camAbove!==null&&g.camAbove!==undefined){
-    const c=g.camAbove;
-    p.push(Math.abs(c)<0.1?'手机跟眼睛齐平':(c>0?'手机比眼睛高一点':'手机比眼睛低一点'));
+  const cb=camBand(g),pb=pitchBand(g);
+  if(cb.known){
+    p.push('手机'+cb.txt);
+    p.push('镜头'+pb.txt);
+  }else{
+    p.push('画面里没有可用地平线，手机高低和俯仰看不准');
   }
-  if(g.pitch!==null&&g.pitch!==undefined)
-    p.push(Math.abs(g.pitch)<1.5?'镜头端平':(g.pitch>0?'镜头稍微往下压':'镜头稍微往上抬'));
   return p.join('，')+'。';
 }
 
@@ -1221,13 +1354,27 @@ function camPlain(R){
   const s=R.subject,g=R.geo;
   if(!s.found)return '先在照片上把人框出来，才知道该站哪。';
   const SF=R.selfie||selfieVerdict(R,R.whoAns==='auto'?null:R.whoAns);
-  if(SF.state==='selfie')
-    return '自己举着手机拍：手臂伸直，手机放在眼睛高度，镜头端平，别仰也别俯。';
-  const hold=g.camAbove===null||g.camAbove===undefined?'和眼睛齐平':
-    (Math.abs(g.camAbove)<0.1?'和眼睛齐平':(g.camAbove>0?'比眼睛稍高一点':'比眼睛稍低一点'));
-  const tilt=g.pitch===null||g.pitch===undefined?'端平':
-    (Math.abs(g.pitch)<1.5?'端平':(g.pitch>0?'跟着这张稍微往下压':'跟着这张稍微往上抬'));
-  return '让别人站在你正前方'+stepTxt(g.D)+'的地方，手机端到'+hold+'，镜头'+tilt+'。';
+  const cb=camBand(g),pb=pitchBand(g);
+  /* 人在画面偏左，说明他是在镜头前进方向的左侧 → 站到拍摄者左前方才对得上构图；
+     正前方只留给基本居中的人。 */
+  const az=g.offAxis||0;
+  const side=Math.abs(az)<3?'正前方':(az<0?'左前方':'右前方');
+  const dist=distPlain(g.D);
+  if(SF.state==='selfie'){
+    /* 手臂完全伸直、手机离脸大概 50–70 厘米；怼脸（二三十厘米）得弯着胳膊，
+       距离超过一臂多半是支着手机或用了自拍杆——三种说法别混成一句 */
+    const arm=g.D<=0.55?('胳膊稍微弯一点，手机离脸'+dist+'，不用伸直')
+      :(g.D>1.45?('把手机支在'+dist+'外（像用了自拍杆）'):('手臂伸直或者微弯，人离手机'+dist));
+    let t='自己举着手机拍：'+arm+'，';
+    if(cb.known)t+='手机'+cb.txt+'，镜头'+pb.txt+'。';
+    else if(g.D<=0.55)t+='手机举到和眼睛差不多高或略高一点，镜头端平（怼脸时别俯拍，脸会显大）；这张没有可用地平线，高低和俯仰看不准。';
+    else t+='手机先放到和眼睛差不多高、镜头端平；这张画面里没有可用地平线，高低和俯仰看不准，拍一张对着取景框再微调。';
+    return t;
+  }
+  let t='让别人站在你'+side+'、离你'+dist+'的地方，';
+  if(cb.known)t+='手机'+cb.txt+'，镜头'+pb.txt+'。';
+  else t+='手机先放到和眼睛差不多高、镜头端平；这张画面里没有可用地平线，高低和俯仰看不准，拍一张对着取景框再微调。';
+  return t;
 }
 
 function compNote(R){
@@ -4549,7 +4696,9 @@ function composePlan(){
   }:null;
 
   const cmp=[];
-  const selfieFix=(SF&&SF.state==='selfie')?(' 这张像自拍：手臂伸直举手机就行，别照着反推的距离往后退；'+
+  const selfieFix=(SF&&SF.state==='selfie')?(' 这张像自拍：'+
+    (ph.geo.tight||ph.geo.D<=0.55?'怼脸距离，胳膊弯着把手机举到离脸二三十厘米就行，别照着反推的距离往后退；'
+      :'手臂伸直举手机就行，别照着反推的距离往后退；')+
     (SF.mir?'画面确认是镜像':'前置画面常是镜像')+'，左右照取景框看。'):'';
   const CC=(dim,want,have,state,verdict,fix)=>
     cmp.push({dim,want:plain(want||'—'),have:plain(have||'—'),state,verdict,
@@ -4565,7 +4714,7 @@ function composePlan(){
         '目标拍的是「'+ph.geo.shot+'」，现场要坐下，手机高度得跟着坐姿改：'+V.seat.chosen.cam+'构图和景别还照仿的那张。');
     }else if(!canPitch){
       CC('机位与景别',want,have,'adjust','微调',
-        '目标图里没有地平线，高度是按“手机端平”估的。现场先按上面的架，再用取景框微调。');
+        '目标图里没有可用地平线，手机高低和俯仰看不准。现场先按「手机和眼睛差不多高、镜头端平」起手，拍一张再对着取景框微调。');
     }else if(!V){
       CC('机位与景别',want,have,'adjust','微调','先补一张场地照，才知道这个机位在现场站不站得住。');
     }else{
@@ -4697,7 +4846,9 @@ function composePlan(){
   if(V&&V.seat.has)add('摆人 · 姿势与表情',V.seat.chosen.name,V.seat.chosen.tip,'场景分析','sc-pose','场地');
 
   if(SF&&SF.state!=='unknown')add('架机位 · 构图',
-    SF.state==='selfie'?'这是自拍：按一条手臂的距离举手机':
+    SF.state==='selfie'?(ph.geo.tight||ph.geo.D<=0.55
+      ?'这是自拍：怼脸拍，胳膊弯着把手机举到离脸二三十厘米'
+      :'这是自拍：按一条手臂的距离举手机'):
       (SF.state==='other'?'找人帮拍：目标那张是别人拍的':'自拍还是他拍拿不准，两种各试一组'),
     SF.tip,'照片仿拍','ph-selfie',tagOf('机位与景别'));
   if(ph&&ph.subject.found)add('架机位 · 构图','人物放'+nineCell(ph.geo.col,ph.geo.row),
@@ -5330,12 +5481,11 @@ function cardRows(R){
 
   const cam=[];
   if(s.found)cam.push('离人'+stepTxt(g.D));
-  if(g.camAbove!==null&&g.camAbove!==undefined){
-    cam.push(Math.abs(g.camAbove)<0.1?'跟眼睛齐平':
-      (g.camAbove>0?'比眼睛高一点':'比眼睛低一点'));
-  }
-  if(g.pitch!==null&&g.pitch!==undefined){
-    cam.push(Math.abs(g.pitch)<1.5?'镜头端平':(g.pitch>0?'稍微往下压':'稍微往上抬'));
+  const cb=camBand(g),pb=pitchBand(g);
+  if(cb.known){
+    cam.push(cb.txt,'镜头'+pb.txt);
+  }else if(s.found){
+    cam.push('高低看不准（没地平线）');
   }
 
   const SF=R.selfie||{};
