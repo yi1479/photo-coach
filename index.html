@@ -518,7 +518,7 @@ footer summary:hover{color:var(--text)}
   </footer>
 
   <footer id="footScene" class="hidden">
-    <details><summary>说明与局限</summary><div class="ftext">只看像素，<b>不认地点、不下载模型</b>。框出的是「人会占的地方」，左中右三处都能设成主推。<b>先答两题</b>再看画面，不确定就选自动判定，答错了能在报告里改。照片只在本机算。</div></details>
+    <details><summary>说明与局限</summary><div class="ftext">只看像素，<b>不认地点、不下载模型</b>。框出的是「人会占的地方」，左中右三处都能设成主推。<b>按常理排除</b>：栏杆顶、墙头、屋顶边这类凌空或高处的水平边，不会让人站上去、坐上去。<b>先答两题</b>再看画面，不确定就选自动判定，答错了能在报告里改。照片只在本机算。</div></details>
   </footer>
 
   <footer id="footPlan" class="hidden">
@@ -3456,7 +3456,7 @@ function colorName(h,L,s){
   return L>150?'浅粉':'玫红 / 洋红';
 }
 
-function sceneMetrics(img){
+function sceneMetrics(img,envHint){
   const nw=img.naturalWidth||img.width, nh=img.naturalHeight||img.height;
   if(!nw||!nh)return null;
   /* 缩到 340 长边再统计：颜色和纹理的分布跟原图一致，速度快几十倍 */
@@ -3620,16 +3620,33 @@ function sceneMetrics(img){
   };
   const BW=0.155,BH=0.44;              /* 人框占画面的宽、高 */
   const lineTh=Math.max(8,Math.min(26,contrast*0.22));
+  /* 白墙、白顶棚也会被逐像素的「像天空」标中，只有天空真连成片（realSky）时才用天空/地平线做常理判断 */
+  const skySolid=envHint!=='室内'&&hasSky&&realSky({hasSky,skyShare,skySpan,skyEdge,topShare,topSat,topL,verticalGrad,edgeMean});
   const standCands=[];
   for(let c=0;c<3;c++){
     const x0=Math.round(c*w/3),x1=Math.round((c+1)*w/3);
-    let bestY=-1,bestE=0;
-    for(let y=Math.round(h*0.46);y<Math.round(h*0.90);y++){
-      let s=0;for(let x=x0;x<x1;x++)s+=hE[y*w+x];
-      s/=(x1-x0);
-      if(s>bestE){bestE=s;bestY=y;}
+    /* 逐行量这一列的水平边：要够强、还要横贯大半列才算一条“线”，零碎的草叶、砖缝不算。
+       然后从下往上挑：最靠下的那条才像脚下踩着的地面线——原来取最强的边，
+       露天场景里最强的往往是栏杆顶、墙头或屋顶边，人就被放到栏杆上了。 */
+    const colE=new Float64Array(h),colF=new Float64Array(h);
+    let maxE=0;
+    for(let y=Math.round(h*0.44);y<Math.round(h*0.93);y++){
+      let s=0,n=0;
+      for(let x=x0;x<x1;x++){const v=hE[y*w+x];s+=v;if(v>lineTh*0.55)n++;}
+      s/=(x1-x0);colE[y]=s;colF[y]=n/(x1-x0);
+      if(s>maxE)maxE=s;
     }
-    const firm=bestE>lineTh&&bestY>0;
+    const need=Math.max(lineTh*0.85,maxE*0.5);
+    let bestY=-1,bestE=0,sawLine=false,footWhy='';
+    for(let y=Math.round(h*0.93)-1;y>=Math.round(h*0.44);y--){
+      if(colF[y]<0.5||colE[y]<need)continue;
+      if(y>1&&y<h-2&&colE[y]<colE[y-1]&&colE[y]<colE[y+1])continue;
+      sawLine=true;
+      const sn=edgeSense(lum,skyMask,rowSky,w,h,hE,c/3,(c+1)/3,y/h,'foot',skySolid);
+      if(sn.ok){bestY=y;bestE=colE[y];break;}
+      if(!footWhy)footWhy=sn.why;
+    }
+    const firm=bestY>0;
     const foot=firm?Math.min(0.93,Math.max(0.66,bestY/h)):0.87;
     const bx=(c+.5)/3-BW/2,by=foot-BH;
     const body=regionStat(bx*w,by*h,(bx+BW)*w,foot*h);
@@ -3640,6 +3657,7 @@ function sceneMetrics(img){
       +sep*0.10+(firm?1.4:0)-Math.abs(foot-0.84)*1.2;
     standCands.push({col:c,row:Math.min(2,Math.max(1,Math.floor(((by+foot)/2)*3))),
       box:{x:bx,y:by,w:BW,h:BH},foot,footFirm:firm,footE:bestE,
+      footWhy:(!firm&&sawLine)?footWhy:'',
       bodyEdge:body.edge,bodyStd:body.std,underEdge:under.edge,headEdge:head.edge,
       L:body.L,edge:body.edge,score,
       bright:body.L>meanL+10?'bright':(body.L<meanL-10?'dark':'mid')});
@@ -3647,6 +3665,7 @@ function sceneMetrics(img){
   standCands.sort((a,b)=>b.score-a.score);
   const pairCands=standCands.slice();
   const pick=pairCands[0]||{col:1,row:2,L:meanL,edge:0,bright:'mid'};
+  const seatCands=seatPlanes(d,w,h,lum,meanL,contrast,skyMask,rowSky,skySolid);
 
   return {
     srcW:nw,srcH:nh,w,h,
@@ -3657,16 +3676,92 @@ function sceneMetrics(img){
     topShare,topHue,topSat,topL,
     topName:colorName(topHue,topL,topSat),
     cells,lightSide,lightQ,
-    seatCands:seatPlanes(d,w,h,lum,meanL,contrast),
+    seatCands,seatRejected:seatCands.rejected||'',
     pair:pick,pairCands,standCands
   };
+}
+
+/* 一条水平边的「常理」校验：它像不像人真能站上去、坐上去的地方。
+   栏杆顶、围墙头、屋顶边、窗台这些边在像素上跟座面/地面线长得一模一样，只能靠常理排掉：
+   ① 边上方连成片是天空——那是屋顶、栏杆、墙头对着天的轮廓线；
+   ② 边落在天空下沿（粗略地平线≈镜头眼高）以上——人眼高度以上的东西不是地面也不是座面；
+   ③ 边下面紧挨着透空的远景，或隔着一层背景才到最底下的地面——那是栏杆、台沿的顶；
+   ④ 边下面直到画面底部是一整面又平又高的墙、没露出地面——那是屋檐、挡墙或高台边。
+   kind='sit' 比 'foot' 更严一点：座面必须明显低于地平线。 */
+function edgeSense(lum,skyMask,rowSky,w,h,hE,x0f,x1f,yf,kind,skySolid){
+  const y=Math.round(yf*h);
+  const xa=Math.max(0,Math.round(x0f*w)+2),xb=Math.min(w,Math.round(x1f*w)-2);
+  if(xb-xa<5||y<Math.round(h*0.3)||y>h-5)return {ok:true,why:''};
+  const stat=(ya,yb)=>{
+    ya=Math.max(1,Math.min(h-2,Math.round(ya)));
+    yb=Math.max(ya+1,Math.min(h-1,Math.round(yb)));
+    let L=0,L2=0,E=0,sk=0,ve=0,veN=0,n=0;
+    for(let yy=ya;yy<yb;yy++)for(let x=xa;x<xb;x++){
+      const p=yy*w+x,v=lum[p];
+      L+=v;L2+=v*v;E+=hE[p];
+      if(skyMask&&skyMask[p])sk++;
+      if(x+2<xb){ve+=Math.abs(v-lum[p+2]);veN++;}
+      n++;
+    }
+    L/=n;
+    return {L,std:Math.sqrt(Math.max(0,L2/n-L*L)),edge:E/n/64,vedge:veN?ve/veN/64:0,sky:sk/n};
+  };
+  const rowSkyAvg=(ya,yb)=>{
+    ya=Math.max(0,Math.min(h-1,Math.round(ya)));
+    yb=Math.max(ya+1,Math.min(h,Math.round(yb)));
+    let s=0;for(let yy=ya;yy<yb;yy++)s+=rowSky[yy]/w;
+    return s/(yb-ya);
+  };
+  /* 天空连成片时，天空下沿 ≈ 地平线（镜头眼高） */
+  let skyBottom=-1;
+  const lim=Math.round(h*0.64);
+  for(let yy=0;yy<lim;yy++)if(rowSky[yy]/w>0.30)skyBottom=yy;
+  const horizonY=skyBottom>=0?skyBottom/h:null;
+
+  const near=stat(y+h*0.012,y+h*0.07);
+  const low=stat(h*0.90,h*0.985);
+  if(skySolid){
+    const up=stat(y-h*0.085,y-h*0.018);
+    const upSky=rowSkyAvg(y-h*0.07,y-h*0.015);
+    if(up.sky>0.32||upSky>0.34)
+      return {ok:false,why:'上方太空旷（像天空或白墙），更像屋顶、栏杆或墙头的边'};
+    if(horizonY!==null&&yf<horizonY+(kind==='sit'?0.055:0.035))
+      return {ok:false,why:'在地平线（镜头眼高）以上，不是地面或座面'};
+    if(rowSkyAvg(y+h*0.01,y+h*0.075)>0.22)
+      return {ok:false,why:'下面透着亮的远景，像栏杆或台沿的边'};
+  }
+  /* 紧挨边下面的面纹理很碎、最底下的地面反而平，两者亮度还差很多——中间隔着东西 */
+  if(near.edge>0.09&&low.edge<0.085&&Math.abs(near.L-low.L)>36)
+    return {ok:false,why:'下面还隔着背景才到地面，像栏杆或台沿的顶'};
+  /* 边下面直到画面底部是一整面又平又高的面（白墙、挡墙、屋檐侧面） */
+  const tall=stat(y+h*0.02,h*0.99);
+  if((h-y)/h>0.36&&tall.std<10.5&&tall.edge<0.06&&tall.vedge<0.06)
+    return {ok:false,why:'下面是一整块平的面、看不到地面，像高台边或墙根'};
+  /* 线下面和画面最底下的地面是同一种面、亮度也差不多：这条线只是贴在/画在地上的线
+     （地砖缝、栏杆横杆、影子边），下面没有能坐的凸起 */
+  if(kind==='sit'&&Math.abs(near.L-low.L)+60*Math.abs(near.edge-low.edge)<16.5)
+    return {ok:false,why:'下面和底部几乎是同一种地面，像地上的线或横杆，不是座面'};
+  /* 座面前沿得有厚度：贴着边下面一点点还是“凸起”，再往下才回到地面。
+     边下面不到 5% 画高就变回最底下那种地面，说明那条边只是贴在地上的横杆、压条或线条 */
+  if(kind==='sit'){
+    const imm=stat(y+h*0.002,y+h*0.010);
+    for(let dy=h*0.014;dy<=h*0.052;dy+=h*0.006){
+      const b=stat(y+dy,y+dy+h*0.020);
+      const matchLow=Math.abs(b.L-low.L)+60*Math.abs(b.edge-low.edge)<15;
+      const diffImm=Math.abs(b.L-imm.L)+60*Math.abs(b.edge-imm.edge)>14;
+      if(matchLow&&diffImm)
+        return {ok:false,why:'下面紧接着就是地面，像贴在地上的横杆或线条，不是能坐的凸起'};
+    }
+  }
+  return {ok:true,why:''};
 }
 
 /* 找「能坐的水平面」：椅子面、长椅、台阶、矮墙、沙发在照片里都长得差不多——
    画面中下部一条比较长、比较平的水平明暗分界，线下面是一块实体，线上面是背景。
    纯像素只认得出这条几何线，认不出「这是椅子还是桌子」，所以给的是「疑似有位子」，
-   并且像室内外一样留一排按钮让人改。 */
-function seatPlanes(d,w,h,lum,meanL,contrast){
+   并且像室内外一样留一排按钮让人改。找不到像样的边，或边过不了常理校验（栏杆顶、
+   屋顶边、墙头），都会在报告里说明原因。 */
+function seatPlanes(d,w,h,lum,meanL,contrast,skyMask,rowSky,skySolid){
   const hE=new Float32Array(w*h);
   const gap=2;
   for(let y=gap;y<h-gap;y++){
@@ -3729,13 +3824,20 @@ function seatPlanes(d,w,h,lum,meanL,contrast){
       col:Math.min(2,((x0+x1)/2/w*3)|0),row:Math.min(2,(y/h*3)|0)});
   }
   cands.sort((a,b)=>b.score-a.score);
-  /* 相邻几行会重复报同一条边，按 y 距离和横向重叠去重 */
-  const out=[];
+  /* 相邻几行会重复报同一条边，按 y 距离和横向重叠去重；
+     过不了常理校验（看着像栏杆顶、屋顶边、墙头）的不算座面，只记下原因写进报告 */
+  const out=[],rej=[];
   for(const c of cands){
     if(out.some(o=>Math.abs(o.y-c.y)<0.045&&Math.min(o.x1,c.x1)-Math.max(o.x0,c.x0)>0.04))continue;
+    const sn=edgeSense(lum,skyMask,rowSky,w,h,hE,c.x0,c.x1,c.y,'sit',skySolid);
+    if(!sn.ok){
+      if(c.score>=3.9&&rej.indexOf(sn.why)<0)rej.push(sn.why);
+      continue;
+    }
     out.push(c);
     if(out.length>=3)break;
   }
+  out.rejected=rej[0]||'';
   return out;
 }
 
@@ -3919,7 +4021,9 @@ function seatVerdict(M,override,env,picks,chosenKey){
     why='画面中下部有一条水平边，可能是座面，也可能是桌沿或地砖缝。';
   }else{
     has=false;label='没找到位子';conf='证据不足';
-    why='画面中下部没找到像位子的水平边，先按站着拍给建议。';
+    why=M.seatRejected
+      ?('画面里有一条像座面的水平边，但它'+M.seatRejected+'——按常理人不好坐上去，没把它算作位子，先按站着拍给建议。现场真有长椅或台阶，点下面「有位子」手动指定。')
+      :'画面中下部没找到像位子的水平边，先按站着拍给建议。';
   }
   if(has&&conf!=='按你的回答')why+='只认这条线，认不出它是椅子还是桌沿——看岔了点下面的「改答案」。';
 
@@ -3953,7 +4057,8 @@ function placeOptions(M){
     else compose='人放在光的对面，脸基本是亮的，最不容易出错';
     const footPct=Math.round(c.foot*100);
     const standTxt=c.footFirm?'脚下有一条清楚的地面线，人踩上去是实的'
-      :'没找到清楚的地面线，脚按靠近画面下缘估的';
+      :(c.footWhy?('画面里那条明显的水平边'+c.footWhy+'，没拿来当落脚线，脚按靠近画面下缘估的')
+        :'没找到清楚的地面线，脚按靠近画面下缘估的');
     const bodyTxt=c.bodyEdge<0.10?'身后没什么杂物，人站进去轮廓立得住'
       :(c.bodyEdge>0.20?'身后纹理偏碎，得靠衣服把人和背景拉开':'身后纹理中等，人还立得住');
     const underTxt=c.underEdge<0.10?'脚下这带是平的':(c.underEdge>0.20?'脚下有点碎，站之前先看一眼':'脚下还算平');
@@ -3961,7 +4066,7 @@ function placeOptions(M){
     let badge;
     if(c===best)badge='最站得住';
     else if(c.bodyEdge>0.20)badge='身后偏碎';
-    else if(!c.footFirm)badge='脚下没线';
+    else if(!c.footFirm)badge=c.footWhy?'那条边不能踩':'脚下没线';
     else if(c.headEdge>=0.12)badge='头顶略挤';
     else badge='也站得住';
     const light=lightRelFor(M,c.col);
@@ -4135,7 +4240,7 @@ function sceneVerdict(M,envOverride,seatOverride,poseKey,placeKey){
     ['主色',M.topName]
   ];
 
-  const note='「站哪儿」框的是人站的地方，不是背景最好看的那格：先找脚下那条地面线，再量左中右三处人框里身后有没有东西挡、脚下平不平、头顶有没有空间，框底就是落脚线。点按钮换主推，照片上最实的那个人框和下面的光关系会跟着走。'+
+  const note='「站哪儿」框的是人站的地方，不是背景最好看的那格：先找脚下那条地面线（取这一列最靠下的那条边，栏杆顶、墙头、屋顶边这类上方是天空或落在地平线以上的边不当地面），再量左中右三处人框里身后有没有东西挡、脚下平不平、头顶有没有空间，框底就是落脚线。点按钮换主推，照片上最实的那个人框和下面的光关系会跟着走。'+
     '同一个位置换个朝向（侧身 30°、背对光）效果会完全不同，这一条它看不出来，得你现场试。'+
     (env.sky?'这张上方有一整片天空，左右和俯仰的判断比没天空的图靠得住。':'这张上方没有连成片的天空，机位高度只能按“站平”给，别拿它当精确值。')+
     (env.conf==='按你的回答'
@@ -4144,7 +4249,7 @@ function sceneVerdict(M,envOverride,seatOverride,poseKey,placeKey){
     '答错或判错都用上面「改答案」按钮改。'+
     (seat.conf==='按你的回答'
       ? '有无位子按你答的算，位子落在画面哪一处由那条水平边或最干净的一处估出来，认不出家具种类。'
-      : '有无位子是找画面中下部一条长水平边推的，认不出家具种类，桌沿、地砖缝、台阶都可能算进去。');
+      : '有无位子是找画面中下部一条长水平边推的，认不出家具种类；栏杆顶、围墙头、屋顶边这类凌空或高处的边会按常理排除，不会让人坐上去。');
 
   /* 一张太暗的图给不了足够信息，七类都可能不够分；这时候别拿“日常自然光”去套夜景，
      老老实实说“先补光/补一张”，面板和保存卡片共用这一份文案。 */
@@ -4274,8 +4379,10 @@ function renderSceneReport(){
       '</div>'+
       '';
   }else{
+    const rej=(SCN.res&&SCN.res.M&&SCN.res.M.seatRejected)?V.seat.why:'';
     html+='<div class="scb"><b>站'+esc(V.place.name)+' · '+esc(V.place.badge)+'</b><p>'+esc(V.place.why)+'</p>'+
-      '<p class="tip">怎么站：'+esc(V.place.tip)+'</p></div>';
+      '<p class="tip">怎么站：'+esc(V.place.tip)+'</p>'+
+      (rej?'<p class="tip">为什么没按坐着给：'+esc(rej)+'</p>':'')+'</div>';
   }
   const placeBtns=V.places.map(o=>'<button type="button" data-place="'+o.key+
     '" aria-pressed="'+(o.key===V.place.key)+'">'+esc(o.name)+' · '+esc(o.badge)+'</button>').join('');
@@ -4497,7 +4604,7 @@ async function runScene(){
   try{
     const img=await loadImgFile(SCN.file);
     if(!img.naturalWidth||img.naturalWidth<160)throw new Error('这张只有 '+img.naturalWidth+' 像素宽，统计不出东西，换张大一点的');
-    const M=sceneMetrics(img);
+    const M=sceneMetrics(img,SCN.envOverride);
     if(!M)throw new Error('这张图读不出像素，可能已经损坏');
     const V=sceneVerdict(M,SCN.envOverride,SCN.seatOverride,SCN.poseKey,SCN.placeKey);
     SCN.res={M,V};
