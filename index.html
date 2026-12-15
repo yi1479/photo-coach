@@ -2041,11 +2041,6 @@ function renderBodySlot(){
     html='<div class="sec">姿势与表情</div><div class="card tight">'+miss+
       '</div>';
   }
-  if(V.adv.length){
-    html+='<div class="sec">下一张请他这样调</div><div class="card tight"><ol class="steps">'+
-      V.adv.map(a=>'<li>'+esc(a)+'</li>').join('')+'</ol>'+
-      '</div>';
-  }
   slot.innerHTML=html;
 }
 
