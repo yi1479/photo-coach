@@ -3623,8 +3623,13 @@ function sceneMetrics(img,envHint){
   /* 白墙、白顶棚也会被逐像素的「像天空」标中，只有天空真连成片（realSky）时才用天空/地平线做常理判断 */
   const skySolid=envHint!=='室内'&&hasSky&&realSky({hasSky,skyShare,skySpan,skyEdge,topShare,topSat,topL,verticalGrad,edgeMean});
   const standCands=[];
+  /* 落脚线只量「人框那一竖条」的宽度：整列宽会把旁边无关的栏杆、灌木、田地也算进去，
+     真地面（台阶、步道）只在人框底下占得住时反而过不了线检测。 */
+  const footW=BW+0.024;
   for(let c=0;c<3;c++){
-    const x0=Math.round(c*w/3),x1=Math.round((c+1)*w/3);
+    const fcx=(c+.5)/3;
+    const fx0=Math.max(0,fcx-footW/2),fx1=Math.min(1,fcx+footW/2);
+    const x0=Math.round(fx0*w),x1=Math.round(fx1*w);
     /* 逐行量这一列的水平边：要够强、还要横贯大半列才算一条“线”，零碎的草叶、砖缝不算。
        然后从下往上挑：最靠下的那条才像脚下踩着的地面线——原来取最强的边，
        露天场景里最强的往往是栏杆顶、墙头或屋顶边，人就被放到栏杆上了。 */
@@ -3642,7 +3647,7 @@ function sceneMetrics(img,envHint){
       if(colF[y]<0.5||colE[y]<need)continue;
       if(y>1&&y<h-2&&colE[y]<colE[y-1]&&colE[y]<colE[y+1])continue;
       sawLine=true;
-      const sn=edgeSense(lum,skyMask,rowSky,w,h,hE,c/3,(c+1)/3,y/h,'foot',skySolid);
+      const sn=edgeSense(lum,skyMask,rowSky,w,h,hE,fx0,fx1,y/h,'foot',skySolid,meanL);
       if(sn.ok){bestY=y;bestE=colE[y];break;}
       if(!footWhy)footWhy=sn.why;
     }
@@ -3653,8 +3658,9 @@ function sceneMetrics(img,envHint){
     const under=regionStat((bx-.012)*w,foot*h,(bx+BW+.012)*w,h*0.985);
     const head=regionStat(bx*w,Math.max(0,by*h-h*0.10),(bx+BW)*w,by*h);
     const sep=Math.min(28,Math.abs(body.L-meanL));
+    /* 有踩实地面线的列优先；没有地面线的列明显降分，不能只凭“身后光滑”压过有地面的列 */
     const score=8-body.edge*22-body.std*0.10-under.edge*14-head.edge*9
-      +sep*0.10+(firm?1.4:0)-Math.abs(foot-0.84)*1.2;
+      +sep*0.10+(firm?1.4:-4.5)-Math.abs(foot-0.84)*1.2;
     standCands.push({col:c,row:Math.min(2,Math.max(1,Math.floor(((by+foot)/2)*3))),
       box:{x:bx,y:by,w:BW,h:BH},foot,footFirm:firm,footE:bestE,
       footWhy:(!firm&&sawLine)?footWhy:'',
@@ -3688,23 +3694,25 @@ function sceneMetrics(img,envHint){
    ③ 边下面紧挨着透空的远景，或隔着一层背景才到最底下的地面——那是栏杆、台沿的顶；
    ④ 边下面直到画面底部是一整面又平又高的墙、没露出地面——那是屋檐、挡墙或高台边。
    kind='sit' 比 'foot' 更严一点：座面必须明显低于地平线。 */
-function edgeSense(lum,skyMask,rowSky,w,h,hE,x0f,x1f,yf,kind,skySolid){
+function edgeSense(lum,skyMask,rowSky,w,h,hE,x0f,x1f,yf,kind,skySolid,meanL){
   const y=Math.round(yf*h);
   const xa=Math.max(0,Math.round(x0f*w)+2),xb=Math.min(w,Math.round(x1f*w)-2);
   if(xb-xa<5||y<Math.round(h*0.3)||y>h-5)return {ok:true,why:''};
   const stat=(ya,yb)=>{
     ya=Math.max(1,Math.min(h-2,Math.round(ya)));
     yb=Math.max(ya+1,Math.min(h-1,Math.round(yb)));
-    let L=0,L2=0,E=0,sk=0,ve=0,veN=0,n=0;
+    let L=0,L2=0,E=0,sk=0,ve=0,veN=0,n=0,dk=0;
     for(let yy=ya;yy<yb;yy++)for(let x=xa;x<xb;x++){
       const p=yy*w+x,v=lum[p];
       L+=v;L2+=v*v;E+=hE[p];
       if(skyMask&&skyMask[p])sk++;
+      if(v<20)dk++;
       if(x+2<xb){ve+=Math.abs(v-lum[p+2]);veN++;}
       n++;
     }
     L/=n;
-    return {L,std:Math.sqrt(Math.max(0,L2/n-L*L)),edge:E/n/64,vedge:veN?ve/veN/64:0,sky:sk/n};
+    return {L,std:Math.sqrt(Math.max(0,L2/n-L*L)),edge:E/n/64,vedge:veN?ve/veN/64:0,
+      sky:sk/n,dark:dk/n};
   };
   const rowSkyAvg=(ya,yb)=>{
     ya=Math.max(0,Math.min(h-1,Math.round(ya)));
@@ -3737,6 +3745,12 @@ function edgeSense(lum,skyMask,rowSky,w,h,hE,x0f,x1f,yf,kind,skySolid){
   const tall=stat(y+h*0.02,h*0.99);
   if((h-y)/h>0.36&&tall.std<10.5&&tall.edge<0.06&&tall.vedge<0.06)
     return {ok:false,why:'下面是一整块平的面、看不到地面，像高台边或墙根'};
+  /* 边下面直到画面底部大半是死黑（亮度<20 的像素过半）：那是阴影、深色栅栏或围栏后的暗处。
+     白天画面里正常地面（步道、地砖、草地）不会黑成这样；只看均价/方差会被角落露出的台阶或亮叶骗过去
+     （黑栅栏占八成、旁边露出一点亮台阶，均值和方差都“正常”），所以按黑像素占比判。
+     整张就很暗的夜景不套这条。 */
+  if(kind==='foot' && meanL>62 && (tall.dark>0.35 || (tall.L<30 && tall.std<15 && tall.edge<0.09)))
+    return {ok:false,why:'下面大半黑成一片，看不出是不是地面（像阴影或深色栅栏）'};
   /* 线下面和画面最底下的地面是同一种面、亮度也差不多：这条线只是贴在/画在地上的线
      （地砖缝、栏杆横杆、影子边），下面没有能坐的凸起 */
   if(kind==='sit'&&Math.abs(near.L-low.L)+60*Math.abs(near.edge-low.edge)<16.5)
@@ -3829,7 +3843,7 @@ function seatPlanes(d,w,h,lum,meanL,contrast,skyMask,rowSky,skySolid){
   const out=[],rej=[];
   for(const c of cands){
     if(out.some(o=>Math.abs(o.y-c.y)<0.045&&Math.min(o.x1,c.x1)-Math.max(o.x0,c.x0)>0.04))continue;
-    const sn=edgeSense(lum,skyMask,rowSky,w,h,hE,c.x0,c.x1,c.y,'sit',skySolid);
+    const sn=edgeSense(lum,skyMask,rowSky,w,h,hE,c.x0,c.x1,c.y,'sit',skySolid,meanL);
     if(!sn.ok){
       if(c.score>=3.9&&rej.indexOf(sn.why)<0)rej.push(sn.why);
       continue;
@@ -4044,7 +4058,9 @@ function seatVerdict(M,override,env,picks,chosenKey){
    光向和构图只用来讲「站这儿会拍成什么样」，不参与挑位置。 */
 function placeOptions(M){
   const list=(M.standCands&&M.standCands.length?M.standCands:[]).slice().sort((a,b)=>a.col-b.col);
-  const best=list.slice().sort((a,b)=>b.score-a.score)[0];
+  /* 只要有一列脚下是真地面，就只在有地面的列里挑“最站得住”；全都没找到地面线才按分数估一个 */
+  const firmList=list.filter(c=>c.footFirm);
+  const best=((firmList.length?firmList:list).slice().sort((a,b)=>b.score-a.score))[0];
   const colTxt=['左侧三分之一','画面正中','右侧三分之一'];
   const sideTxt=M.lightSide==='left'?'左':(M.lightSide==='right'?'右':'');
   return list.map(c=>{
@@ -4061,12 +4077,13 @@ function placeOptions(M){
         :'没找到清楚的地面线，脚按靠近画面下缘估的');
     const bodyTxt=c.bodyEdge<0.10?'身后没什么杂物，人站进去轮廓立得住'
       :(c.bodyEdge>0.20?'身后纹理偏碎，得靠衣服把人和背景拉开':'身后纹理中等，人还立得住');
-    const underTxt=c.underEdge<0.10?'脚下这带是平的':(c.underEdge>0.20?'脚下有点碎，站之前先看一眼':'脚下还算平');
+    const underTxt=!c.footFirm?'脚下那带看不出是能踩的地面'
+      :(c.underEdge<0.10?'脚下这带是平的':(c.underEdge>0.20?'脚下有点碎，站之前先看一眼':'脚下还算平'));
     const headTxt=c.headEdge<0.12?'头顶有空间':'头顶那块有点挤';
     let badge;
-    if(c===best)badge='最站得住';
+    if(c===best)badge=c.footFirm?'最站得住':'只能估这儿';
+    else if(!c.footFirm)badge=c.footWhy?'脚下不是地面':'脚下没线';
     else if(c.bodyEdge>0.20)badge='身后偏碎';
-    else if(!c.footFirm)badge=c.footWhy?'那条边不能踩':'脚下没线';
     else if(c.headEdge>=0.12)badge='头顶略挤';
     else badge='也站得住';
     const light=lightRelFor(M,c.col);
@@ -4076,7 +4093,8 @@ function placeOptions(M){
       name:colTxt[c.col],cell:colTxt[c.col],
       L:c.L,edge:c.edge,light,brief:compose,
       why:standTxt+'；'+bodyTxt+'；'+underTxt+'，'+headTxt+'。'+compose+'。',
-      tip:'人站在框里、脚踩框底，别超出框宽；'+light+'。离镜头两三步，让整个框刚好装下人。'
+      tip:(c.footFirm?'':'这格没找到清楚的地面线，别照着框底硬站，先看清脚下是不是平地；')+
+        '人站在框里、脚踩框底，别超出框宽；'+light+'。离镜头两三步，让整个框刚好装下人。'
     };
   });
 }
@@ -4834,9 +4852,10 @@ function composePlan(){
   if(ph){
     const want=hasTarget?(colTxt[targetCol]+'（九宫格'+targetCell+'）'):'还没圈出人物';
     const alts=V?(V.places||[]):[];
+    const otherFirm=V?alts.filter(o=>o.key!==V.place.key&&o.footFirm).length:0;
     const hit=hasTarget?alts.find(o=>o.col===targetCol):null;
     const have=V?((V.seat.has?'坐':'站')+colTxt[siteCol]+(V.seat.has?'':' · '+V.place.badge)+
-      (alts.length>1?'，另外两处也站得住':'')):'还没交场地照';
+      (otherFirm===2?'，另外两处也站得住':(otherFirm===1?'，还有一处也站得住':''))):'还没交场地照';
     if(!hasTarget)CC('人站在哪儿',want,have,'adjust','微调','回「照片仿拍」在照片上拖个框把人圈出来，才知道该摆到哪一格。');
     else if(!V)CC('人站在哪儿',want,have,'adjust','微调','补一张场地照，才知道哪块地方站得下人。');
     else if(targetCol===siteCol)CC('人站在哪儿',want,have,'match','照搬','目标里的人和现场最稳的那处在同一列，按'+targetCell+'照着摆就行。');
